@@ -47,6 +47,8 @@ from vllm.model_executor.models.kimi_k25_vit import (
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     init_vllm_registered_model,
+    lwd_role,
+    lwd_skips_module,
     make_layers,
     maybe_prefix,
 )
@@ -903,9 +905,19 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
             prefix=f"{prefix}.layers",
         )
 
-        if get_pp_group().is_last_rank:
+        # LWD: the cloud owns the final norm (it normalizes before hidden
+        # states go DOWN); the edge gets a placeholder so the inherited
+        # compute_logits call site stays untouched and becomes an identity.
+        role = lwd_role()
+        if get_pp_group().is_last_rank and not lwd_skips_module("model.norm", role):
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-            if config.attn_res_block_size is not None:
+        else:
+            self.norm = PPMissingLayer()
+
+        # The attention-residual tail of the final norm only runs in the cloud
+        # forward; the edge keeps placeholders (attributes stay present).
+        if config.attn_res_block_size is not None:
+            if get_pp_group().is_last_rank and not lwd_skips_module("output_attn_res_norm", role):
                 self.output_attn_res_norm = RMSNorm(
                     config.hidden_size,
                     eps=config.rms_norm_eps,
@@ -917,9 +929,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
                     quant_config=None,
                     prefix=f"{prefix}.output_attn_res_proj",
                 )
-        else:
-            self.norm = PPMissingLayer()
-            if config.attn_res_block_size is not None:
+            else:
                 self.output_attn_res_norm = PPMissingLayer()
                 self.output_attn_res_proj = PPMissingLayer()
 
@@ -1277,34 +1287,48 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
         self.device = current_platform.current_device()
         vision_quant_config = self._maybe_ignore_quant_config(self.quant_config)
 
+        # LWD: the edge owns the vision tower and the projector; the cloud
+        # keeps placeholders because its weight split ships none of those
+        # tensors. The build-time guard decides memory, the ownership-table
+        # row decides load-time filtering -- the two must stay in step.
+        role = lwd_role()
+        skip_tower = lwd_skips_module("vision_tower", role)
+        skip_projector = lwd_skips_module("mm_projector", role)
         with self._mark_tower_model(vllm_config, "image"):
-            self.vision_tower = MoonViT3dPretrainedModel(
-                self.config.vision_config,
-                quant_config=vision_quant_config,
-                prefix=maybe_prefix(prefix, "vision_tower"),
-            )
-            if vision_quant_config is not None:
-                self.vision_tower = self.vision_tower.to(device=self.device)
+            if skip_tower:
+                self.vision_tower = PPMissingLayer()
             else:
-                self.vision_tower = self.vision_tower.to(
+                self.vision_tower = MoonViT3dPretrainedModel(
+                    self.config.vision_config,
+                    quant_config=vision_quant_config,
+                    prefix=maybe_prefix(prefix, "vision_tower"),
+                )
+                if vision_quant_config is not None:
+                    self.vision_tower = self.vision_tower.to(device=self.device)
+                else:
+                    self.vision_tower = self.vision_tower.to(
+                        device=self.device,
+                        dtype=model_config.dtype,
+                    )
+
+            if skip_projector:
+                self.mm_projector = PPMissingLayer()
+            else:
+                self.mm_projector = AscendKimiK3MultiModalProjector(
+                    self.config.vision_config,
+                    use_data_parallel=self.use_data_parallel,
+                    quant_config=vision_quant_config,
+                    prefix=maybe_prefix(prefix, "mm_projector"),
+                    enable_rotation=get_rotation_path(vllm_config) is not None,
+                )
+        if not skip_projector:
+            if vision_quant_config is not None:
+                self.mm_projector = self.mm_projector.to(device=self.device)
+            else:
+                self.mm_projector = self.mm_projector.to(
                     device=self.device,
                     dtype=model_config.dtype,
                 )
-
-            self.mm_projector = AscendKimiK3MultiModalProjector(
-                self.config.vision_config,
-                use_data_parallel=self.use_data_parallel,
-                quant_config=vision_quant_config,
-                prefix=maybe_prefix(prefix, "mm_projector"),
-                enable_rotation=get_rotation_path(vllm_config) is not None,
-            )
-        if vision_quant_config is not None:
-            self.mm_projector = self.mm_projector.to(device=self.device)
-        else:
-            self.mm_projector = self.mm_projector.to(
-                device=self.device,
-                dtype=model_config.dtype,
-            )
 
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
