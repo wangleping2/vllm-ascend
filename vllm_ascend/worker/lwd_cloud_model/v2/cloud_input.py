@@ -5,7 +5,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.config.lwd import LwdConnectionId
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.v1.worker.gpu.lwd.cloud_input import (
     LwdCloudBatchView,
     LwdCloudInputAssembler,
@@ -110,8 +110,6 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         view: LwdCloudBatchView,
         connection: LwdConnectionId,
     ) -> LwdStagedWindow:
-        import torch.distributed as dist
-
         tp = get_tp_group()
         source_rank = self._up_source_rank(connection, tp.ranks)
         if source_rank == self._local_rank:
@@ -125,14 +123,26 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             numel = sum(window.rows for window in plan) * self._elements_per_row()
             device_payload = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
             window_index = None
-        if tp.world_size > 1:
-            dist.broadcast(
-                device_payload,
-                src=source_rank,
-                group=tp.device_group,
-                async_op=True,
-            ).wait()
+        self._fan_out_from_endpoint(device_payload, connection)
         return LwdStagedWindow(device_payload, window_index, plan)
+
+    def _fan_out_from_endpoint(self, tensor: torch.Tensor, connection: LwdConnectionId) -> None:
+        """Deliver `tensor`, held by the endpoint, to every rank of the DP.
+
+        The endpoint is the (PCP 0, TP 0) rank. It first reaches the TP0 rank
+        of the other PCP ranks over the PCP group, and each of them then
+        broadcasts within its own TP group. Both hops are issued in the same
+        order on every rank and disappear at PCP=1 / TP=1.
+        """
+        import torch.distributed as dist
+
+        tp = get_tp_group()
+        pcp = get_pcp_group()
+        source_rank = self._up_source_rank(connection, tp.ranks)
+        if pcp.world_size > 1 and tp.rank_in_group == 0 and source_rank == pcp.ranks[0]:
+            dist.broadcast(tensor, src=source_rank, group=pcp.device_group, async_op=True).wait()
+        if tp.world_size > 1:
+            dist.broadcast(tensor, src=tp.ranks[0], group=tp.device_group, async_op=True).wait()
 
     def _broadcast_lookahead(
         self,
@@ -147,18 +157,11 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         if not indices:
             return
         tp = get_tp_group()
-        if tp.world_size == 1:
+        if tp.world_size == 1 and get_pcp_group().world_size == 1:
             return
-        import torch.distributed as dist
-
         index_tensor = torch.tensor(indices, dtype=torch.int64, device=self.device)
         lookahead = next_prompt_embeds.index_select(0, index_tensor)
-        dist.broadcast(
-            lookahead,
-            src=self._up_source_rank(connection, tp.ranks),
-            group=tp.device_group,
-            async_op=True,
-        ).wait()
+        self._fan_out_from_endpoint(lookahead, connection)
         next_prompt_embeds.index_copy_(0, index_tensor, lookahead)
 
     def _elements_per_row(self) -> int:

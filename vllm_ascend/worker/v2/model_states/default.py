@@ -375,6 +375,10 @@ class AscendModelState(DefaultModelState):
         }
 
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states) -> torch.Tensor:
+        self.publish_embedding_num_tokens_padded(input_batch)
+        return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+
+    def publish_embedding_num_tokens_padded(self, input_batch: AscendInputBatch) -> None:
         # MRV2 prepares MM embeddings before entering ForwardContext. Upstream
         # slices input_ids to valid local rows to match the image mask, leaving
         # different input lengths on PCP ranks. Publish the common padded length
@@ -382,7 +386,6 @@ class AscendModelState(DefaultModelState):
         set_embedding_num_tokens_padded = getattr(self.model, "set_embedding_num_tokens_padded", None)
         if set_embedding_num_tokens_padded is not None:
             set_embedding_num_tokens_padded(input_batch.num_tokens_after_padding)
-        return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
 
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)

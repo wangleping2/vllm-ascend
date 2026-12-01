@@ -47,6 +47,14 @@ class LwdAscendCloudModelState(LwdCloudModelStateMixin, AscendModelState):
             enable_lookahead=enable_lookahead,
         )
 
+    def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states) -> torch.Tensor:
+        # The LWD path embeds the rank-local rows itself, outside the
+        # ForwardContext. Under PCP x TP vocabulary sharding that lookup is a
+        # collective over the PCP group at one common length, which the native
+        # state publishes here; keep it published on the LWD path too.
+        self.publish_embedding_num_tokens_padded(input_batch)
+        return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+
     def prepare_inputs(self, input_batch: AscendInputBatch, req_states: RequestState) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.lwd_input_assembler.hash_model_inputs(input_batch.num_tokens_after_padding))
