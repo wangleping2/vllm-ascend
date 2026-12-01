@@ -4,12 +4,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 import torch
+from transformers import PreTrainedConfig
 from vllm.config import VllmConfig
 from vllm.config.device import DeviceConfig
 from vllm.config.lwd import LwdConnectionId
 from vllm.forward_context import set_forward_context
-from vllm.v1.worker.gpu.lwd.cloud_input import LwdCloudBatchView, LwdStagedWindow
+from vllm.v1.worker.gpu.lwd.cloud_input import (
+    LwdCloudBatchView,
+    LwdPcpRowLayout,
+    LwdStagedWindow,
+)
 from vllm.v1.worker.gpu.lwd.down_payload import LwdDownPayloadBuilder
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
@@ -27,6 +33,7 @@ from vllm_ascend.worker.lwd_cloud_model.v2.model_wrapper import (
     LwdAscendCloudModelWrapper,
 )
 from vllm_ascend.worker.lwd_hash.lwd_hash_routing import LwdHashRoutingState
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 
 def _hash_assembler() -> LwdAscendCloudInputAssembler:
@@ -37,6 +44,12 @@ def _hash_assembler() -> LwdAscendCloudInputAssembler:
         max_num_tokens=4,
         enable_lookahead=False,
     )
+    # One hash MoE layer routing to one of 8 experts, no Engram: the tail of
+    # the UP frame is one int32 per token.
+    assembler.up_payload_layout = LwdUpPayloadLayout(
+        hidden_size=2, num_hash_layers=1, hash_top_k=1, num_engram_layers=0, num_engram_cols=0
+    )
+    assembler.lwd_engram_inputs = None
     assembler.lwd_hash_state = LwdHashRoutingState(1, 1, 8)
     assembler.num_hash_layers = 1
     assembler.num_experts_per_tok = 1
@@ -125,6 +138,73 @@ def test_prompt_windows_populate_hash_ids_before_batch_assembly(monkeypatch) -> 
     assert assembler._lwd_hash_token_ids[:2].tolist() == [5, 6]
 
 
+def test_pcp_hash_context_is_built_globally_and_gathered_per_rank() -> None:
+    """Under PCP the prompt window is planned in global rows while the model
+    runs on this rank's rows: the context follows the view's row layout, and
+    padding rows do not inherit the mask of the global row they point at."""
+    assembler = _hash_assembler()
+    assembler._lwd_hash_experts_global = torch.zeros_like(assembler._lwd_hash_experts)
+    assembler._lwd_hash_prompt_mask_global = torch.zeros_like(assembler._lwd_hash_prompt_mask)
+    assert assembler.lwd_hash_state is not None
+    assembler.lwd_hash_state.add_chunk("r1", 4, 0, torch.tensor([[[3]], [[4]], [[5]], [[6]]]))
+    # Global rows: prompt rows 0-1 of r1 and a decode of r2; this rank holds
+    # global rows 2 and 0, padded to three rows.
+    view = _view()._replace(
+        req_ids=["r1", "r2"],
+        idx_mapping_np=np.array([0, 1]),
+        num_scheduled_tokens=np.array([2, 1], dtype=np.int32),
+        query_start_loc_np=np.array([0, 2, 3], dtype=np.int32),
+        prefill_len_np=np.array([4, 1], dtype=np.int32),
+        num_computed_tokens_np=np.array([0, 1], dtype=np.int32),
+        pcp_layout=LwdPcpRowLayout(torch.tensor([2, 0, 0]), 2),
+    )
+
+    assembler._prepare_hash_batch(view, torch.tensor([9, 8]))
+
+    assert assembler._lwd_hash_step_tokens == 2
+    assert assembler._lwd_hash_token_ids[:4].tolist() == [9, 8, 0, 0]
+    assert assembler._lwd_hash_experts[:3, 0, 0].tolist() == [0, 3, 0]
+    assert assembler._lwd_hash_prompt_mask.tolist() == [False, True, False, False]
+
+
+class _V4Config(PreTrainedConfig):
+    model_type = "deepseek_v4"
+
+
+def test_hash_routing_accepts_pcp_but_keeps_dp_and_dcp_single() -> None:
+    """The hash routing gate used to pin DP=PCP=DCP=1. PCP is planned in
+    global rows now; DP and DCP stay out."""
+    hf_config = _V4Config(
+        hidden_size=2,
+        num_hidden_layers=1,
+        mlp_layer_types=["hash_moe"],
+        num_experts_per_tok=1,
+        n_routed_experts=8,
+    )
+
+    def assembler(pcp_size: int, dp_size: int = 1) -> LwdAscendCloudInputAssembler:
+        return LwdAscendCloudInputAssembler(
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(hf_config=hf_config),
+                lwd_config=object(),
+                parallel_config=SimpleNamespace(
+                    data_parallel_size=dp_size,
+                    prefill_context_parallel_size=pcp_size,
+                    decode_context_parallel_size=1,
+                ),
+            ),
+            device=torch.device("cpu"),
+            hidden_size=2,
+            max_num_tokens=4,
+            enable_lookahead=False,
+        )
+
+    assert assembler(2)._lwd_hash_experts_global is not None
+    assert assembler(1)._lwd_hash_experts_global is None
+    with pytest.raises(ValueError, match="DP=DCP=1"):
+        assembler(2, dp_size=2)
+
+
 def test_dummy_hash_batch_does_not_reuse_real_mask() -> None:
     wrapper, assembler, _ = _wrapper()
     assert assembler.lwd_hash_state is not None
@@ -175,6 +255,10 @@ def test_lmhead_tp_captures_trimmed_logits_and_routes_connections(monkeypatch) -
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.lwd.model_runner.get_tp_group",
         lambda: SimpleNamespace(is_first_rank=False, rank_in_group=0),
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.lwd.model_runner.get_pcp_group",
+        lambda: SimpleNamespace(rank_in_group=0),
     )
     monkeypatch.setattr("torch.cuda.Event", lambda: SimpleNamespace(record=lambda: None))
 
