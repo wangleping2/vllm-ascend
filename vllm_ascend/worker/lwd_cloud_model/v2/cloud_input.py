@@ -25,6 +25,10 @@ from vllm_ascend.worker.lwd_hash.lwd_hash_routing import (
 from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 
+def _pcp_buffer(buffer: torch.Tensor, pcp_enabled: bool) -> torch.Tensor | None:
+    return torch.zeros_like(buffer) if pcp_enabled else None
+
+
 class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
     def __init__(
         self,
@@ -54,12 +58,8 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         self.num_experts_per_tok = getattr(config, "num_experts_per_tok", 0)
         if num_hash_layers and vllm_config.lwd_config is not None:
             parallel = vllm_config.parallel_config
-            if (
-                parallel.data_parallel_size != 1
-                or parallel.prefill_context_parallel_size != 1
-                or parallel.decode_context_parallel_size != 1
-            ):
-                raise ValueError("LWD Hash routing requires DP=PCP=DCP=1")
+            if parallel.data_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+                raise ValueError("LWD Hash routing requires DP=DCP=1")
             self.lwd_hash_state = LwdHashRoutingState(
                 num_hash_layers,
                 config.num_experts_per_tok,
@@ -74,6 +74,11 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             self._lwd_hash_token_ids = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
             self._lwd_hash_placeholder_ids = torch.zeros_like(self._lwd_hash_token_ids)
             self._lwd_hash_step_tokens: int | None = None
+            # PCP builds the hash context in global-batch rows and gathers the
+            # rank's rows out of it; the global copy lives in these buffers.
+            pcp_enabled = parallel.prefill_context_parallel_size > 1
+            self._lwd_hash_experts_global = _pcp_buffer(self._lwd_hash_experts, pcp_enabled)
+            self._lwd_hash_prompt_mask_global = _pcp_buffer(self._lwd_hash_prompt_mask, pcp_enabled)
 
     def bind_engram_inputs(self, engram_inputs: LwdEngramInputs) -> None:
         self.lwd_engram_inputs = engram_inputs
@@ -179,9 +184,19 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         self._prepare_hash_batch(view, input_ids)
 
     def _prepare_hash_batch(self, view: LwdCloudBatchView, input_ids: torch.Tensor | None) -> None:
+        """Publish this step's hash routing context over the model's rows.
+
+        The prompt window, and with it the expert IDs the edge routed, is
+        planned in the batch's own rows. Under PCP those are the global rows,
+        while the model runs on this rank's rows: the context is then built
+        globally and gathered with the view's row layout. The token ids come
+        from the rank-local `input_ids` either way, as the model reads them.
+        """
         if self.lwd_hash_state is None:
             return
-        self._lwd_hash_step_tokens = int(view.num_scheduled_tokens.sum())
+        layout = view.pcp_layout
+        step_tokens = layout.num_local_tokens if layout is not None else int(view.num_scheduled_tokens.sum())
+        self._lwd_hash_step_tokens = step_tokens
         self._lwd_hash_prompt_mask.zero_()
         self._lwd_hash_token_ids.zero_()
         if input_ids is not None:
@@ -195,8 +210,20 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             view.prefill_len_np,
         )
         self._lwd_hash_experts.zero_()
-        self._lwd_hash_experts[: batch.shape[0]].copy_(batch)
-        self._lwd_hash_prompt_mask[: mask.shape[0]].copy_(mask)
+        if layout is None:
+            self._lwd_hash_experts[: batch.shape[0]].copy_(batch)
+            self._lwd_hash_prompt_mask[: mask.shape[0]].copy_(mask)
+            return
+        experts_global = self._lwd_hash_experts_global
+        mask_global = self._lwd_hash_prompt_mask_global
+        assert experts_global is not None and mask_global is not None
+        experts_global[: batch.shape[0]].copy_(batch)
+        mask_global[: mask.shape[0]].copy_(mask)
+        # Only the real rows are gathered: padding rows point at global row 0
+        # and keep the zeroed context.
+        real_rows = layout.local_gather_idx[:step_tokens]
+        self._lwd_hash_experts[:step_tokens].copy_(experts_global.index_select(0, real_rows))
+        self._lwd_hash_prompt_mask[:step_tokens].copy_(mask_global.index_select(0, real_rows))
 
     def _stage_window_extras(
         self,
