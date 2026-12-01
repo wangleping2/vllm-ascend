@@ -11,7 +11,7 @@ import yaml
 from transformers import Qwen3_5TextConfig
 from vllm.config import VllmConfig
 from vllm.config.device import DeviceConfig
-from vllm.config.lwd import resolve_lwd_config
+from vllm.config.lwd import LwdConnectionId, resolve_lwd_config
 from vllm.config.model import ModelConfig
 from vllm.v1.worker.gpu.lwd.cloud_input import LwdCloudBatchView
 from vllm.v1.worker.gpu.lwd.model_state import LwdCloudModelStateMixin
@@ -129,7 +129,7 @@ def test_qwen35_linear_attention_composes_lwd_and_mamba_state(tmp_path: Path) ->
     assert state_cls is LwdAscendCloudMambaHybridModelState
     assert issubclass(state_cls, LwdCloudModelStateMixin)
     assert issubclass(state_cls, AscendMambaHybridModelState)
-    assert state_cls.prepare_inputs_embeds is LwdCloudModelStateMixin.prepare_inputs_embeds
+    assert state_cls.prepare_inputs_embeds is LwdAscendCloudModelState.prepare_inputs_embeds
     assert state_cls.prepare_attn is AscendMambaHybridModelState.prepare_attn
     assert state_cls.compute_sample_logits is LwdCloudModelStateMixin.compute_sample_logits
     assert state.prompt_embeds_state is None
@@ -163,7 +163,7 @@ def test_engram_state_composes_lwd_and_native_execution() -> None:
     overrides = runner.lwd_model_state_overrides()
 
     assert overrides[EngramModelState] is LwdAscendCloudEngramModelState
-    assert LwdAscendCloudEngramModelState.prepare_inputs_embeds is LwdCloudModelStateMixin.prepare_inputs_embeds
+    assert LwdAscendCloudEngramModelState.prepare_inputs_embeds is LwdAscendCloudModelState.prepare_inputs_embeds
     assert LwdAscendCloudEngramModelState.prepare_attn is EngramModelState.prepare_attn
 
 
@@ -188,23 +188,15 @@ class _PromptStage:
         self.consumed += n_rows
 
 
-def test_cloud_leader_broadcasts_staged_prompt_window(tmp_path: Path, monkeypatch) -> None:
-    vllm_config = _cloud_config(tmp_path, "full_attention")
-    state = LwdAscendCloudModelState(vllm_config, torch.nn.Module(), None, torch.device("cpu"))
-    stage = _PromptStage(torch.arange(1, 9, dtype=torch.bfloat16))
-    state.bind_lwd_prompt_stage(stage, local_rank=4)
-    view = LwdCloudBatchView(
-        req_ids=["r1"],
-        idx_mapping_np=np.array([3]),
-        num_scheduled_tokens=np.array([2], dtype=np.int32),
-        num_computed_tokens_np=np.array([0], dtype=np.int32),
-        prefill_len_np=np.array([4], dtype=np.int32),
-        query_start_loc_np=np.array([0, 2], dtype=np.int32),
-    )
+def _mock_window_fan_out(
+    monkeypatch, tp_group: SimpleNamespace, pcp_group: SimpleNamespace
+) -> list[tuple[torch.Tensor, int, str]]:
+    """Record `(tensor, src, group)` of every broadcast and stub the stream
+    objects the staging uses."""
     broadcasts = []
 
     def broadcast(tensor, *, src, group, async_op):
-        broadcasts.append((tensor.clone(), src, group, async_op))
+        broadcasts.append((tensor.clone(), src, group))
         return SimpleNamespace(wait=lambda: None)
 
     class _Stream:
@@ -224,20 +216,79 @@ def test_cloud_leader_broadcasts_staged_prompt_window(tmp_path: Path, monkeypatc
     monkeypatch.setattr("torch.distributed.broadcast", broadcast)
     monkeypatch.setattr(
         "vllm_ascend.worker.lwd_cloud_model.v2.cloud_input.get_tp_group",
-        lambda: SimpleNamespace(world_size=2, ranks=[4, 5], device_group="hccl"),
+        lambda: tp_group,
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.worker.lwd_cloud_model.v2.cloud_input.get_pcp_group",
+        lambda: pcp_group,
     )
     monkeypatch.setattr("torch.cuda.Stream", lambda device: _Stream())
     monkeypatch.setattr("torch.cuda.Event", _Event)
     monkeypatch.setattr("torch.cuda.stream", stream_context)
     monkeypatch.setattr("torch.cuda.current_stream", lambda: current_stream)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    return broadcasts
+
+
+def _stage_prompt_window(state: LwdAscendCloudModelState, **bind_kwargs) -> None:
+    state.bind_lwd_prompt_stage(_PromptStage(torch.arange(1, 9, dtype=torch.bfloat16)), **bind_kwargs)
+    view = LwdCloudBatchView(
+        req_ids=["r1"],
+        idx_mapping_np=np.array([3]),
+        num_scheduled_tokens=np.array([2], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        prefill_len_np=np.array([4], dtype=np.int32),
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+    )
+    state.lwd_input_assembler.stage_prompt_window(
+        view,
+        torch.zeros((2, 2), dtype=torch.bfloat16),
+        torch.zeros((4, 2), dtype=torch.bfloat16),
+    )
+
+
+def test_cloud_leader_broadcasts_staged_prompt_window(tmp_path: Path, monkeypatch) -> None:
+    vllm_config = _cloud_config(tmp_path, "full_attention")
+    state = LwdAscendCloudModelState(vllm_config, torch.nn.Module(), None, torch.device("cpu"))
+    state.bind_lwd_prompt_stage(_PromptStage(torch.arange(1, 9, dtype=torch.bfloat16)), local_rank=4)
+    view = LwdCloudBatchView(
+        req_ids=["r1"],
+        idx_mapping_np=np.array([3]),
+        num_scheduled_tokens=np.array([2], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        prefill_len_np=np.array([4], dtype=np.int32),
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+    )
+    broadcasts = _mock_window_fan_out(
+        monkeypatch,
+        SimpleNamespace(world_size=2, ranks=[4, 5], device_group="hccl"),
+        SimpleNamespace(world_size=1),
+    )
     inputs_embeds = torch.zeros((2, 2), dtype=torch.bfloat16)
     next_prompt_embeds = torch.zeros((4, 2), dtype=torch.bfloat16)
 
     state.lwd_input_assembler.stage_prompt_window(view, inputs_embeds, next_prompt_embeds)
 
     assert inputs_embeds.tolist() == [[1.0, 2.0], [3.0, 4.0]]
-    assert stage.consumed == 2
+    assert state.lwd_input_assembler.prompt_stage.consumed == 2
     assert len(broadcasts) == 1
     assert broadcasts[0][0].tolist() == [1.0, 2.0, 3.0, 4.0]
-    assert broadcasts[0][1:] == (4, "hccl", True)
+    assert broadcasts[0][1:] == (4, "hccl")
+
+
+def test_pcp_endpoint_fans_the_window_out_to_every_pcp_rank_tp0_first(tmp_path: Path, monkeypatch) -> None:
+    """Under PCP the ranks of a DP hold different rows of the same prompt
+    window, so the endpoint reaches them all: first the TP0 rank of every
+    other PCP rank over the PCP group, then each TP group from its TP0."""
+    vllm_config = _cloud_config(tmp_path, "full_attention")
+    state = LwdAscendCloudModelState(vllm_config, torch.nn.Module(), None, torch.device("cpu"))
+    broadcasts = _mock_window_fan_out(
+        monkeypatch,
+        SimpleNamespace(world_size=2, ranks=[4, 5], rank_in_group=0, device_group="hccl"),
+        SimpleNamespace(world_size=2, ranks=[4, 6], device_group="pcp"),
+    )
+
+    _stage_prompt_window(state, up_src_ranks={LwdConnectionId(0, 0, 0): 4}, local_rank=4)
+
+    assert state.lwd_input_assembler.prompt_stage.consumed == 2
+    assert [(src, group) for _, src, group in broadcasts] == [(4, "pcp"), (4, "hccl")]
