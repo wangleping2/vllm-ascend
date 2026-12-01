@@ -285,7 +285,8 @@ def _host_bootstrap(monkeypatch) -> None:
     )
 
 
-def _init(monkeypatch, config: LwdConfig, *, dp_identity: tuple[int, int] = (0, 0)) -> None:
+def _init(monkeypatch, config: LwdConfig, *, dp_rank: int = 0) -> None:
+    """Bootstrap as the (PCP 0, TP 0) process of cloud DP `dp_rank`."""
     monkeypatch.setattr(
         lwd_host_channels,
         "get_current_vllm_config",
@@ -294,7 +295,9 @@ def _init(monkeypatch, config: LwdConfig, *, dp_identity: tuple[int, int] = (0, 
             device_config=SimpleNamespace(device="npu"),
         ),
     )
-    monkeypatch.setattr(lwd_host_channels, "_my_dp_identity", lambda: dp_identity)
+    monkeypatch.setattr(lwd_host_channels, "_my_dp_rank", lambda: dp_rank)
+    monkeypatch.setattr(lwd_host_channels, "_my_instance_rank", lambda: 0)
+    monkeypatch.setattr(lwd_host_channels, "lwd_dp_endpoint_rank", lambda: 0)
     lwd_host_channels.lwd_init_host_channels()
 
 
@@ -350,7 +353,7 @@ def _run_init(
     role: str,
     instance_id: int,
     dp_rank: int = 0,
-    tp_rank: int = 0,
+    instance_rank: int = 0,
     connections: tuple[LwdDPConnection, ...] | None = None,
 ) -> list[_FakeListener]:
     """Run the bootstrap with fake listeners, IOs and identity; return the
@@ -377,7 +380,8 @@ def _run_init(
         device_config=SimpleNamespace(device="npu"),
     )
     monkeypatch.setattr(lwd_host_channels, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(lwd_host_channels, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    monkeypatch.setattr(lwd_host_channels, "_my_instance_rank", lambda: instance_rank)
+    monkeypatch.setattr(lwd_host_channels, "lwd_dp_endpoint_rank", lambda: 0)
     monkeypatch.setattr(lwd_host_channels, "_resolve_up_block_mb", lambda: 32)
     monkeypatch.setattr(lwd_host_channels, "LwdUcxListener", fake_listener)
     monkeypatch.setattr(lwd_host_channels, "LwdBaseUcxChannelIo", _FakeIo)
@@ -453,7 +457,7 @@ def test_edge_owns_every_cloud_dp_link(monkeypatch) -> None:
 
 def test_cloud_dp_owns_only_its_own_link(monkeypatch) -> None:
     """Each cloud DP engine binds its own listener and holds its own link."""
-    _init(monkeypatch, _single_instance_config("cloud"), dp_identity=(1, 0))
+    _init(monkeypatch, _single_instance_config("cloud"), dp_rank=1)
 
     assert _Listener.created == [(CLOUD_ADDR, CLOUD_DATA_PORT + 1)]
     assert set(lwd_host_channels._UCX_IOS) == {
@@ -522,9 +526,8 @@ def test_dp_identity_survives_the_independent_dp_reset(monkeypatch) -> None:
         "get_current_vllm_config",
         lambda: SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_index=1, data_parallel_rank=0)),
     )
-    monkeypatch.setattr(lwd_host_channels, "get_tensor_model_parallel_rank", lambda: 0)
 
-    assert lwd_host_channels._my_dp_identity() == (1, 0)
+    assert lwd_host_channels._my_dp_rank() == 1
 
 
 def test_dp_identity_falls_back_to_the_rank_field(monkeypatch) -> None:
@@ -534,9 +537,17 @@ def test_dp_identity_falls_back_to_the_rank_field(monkeypatch) -> None:
         "get_current_vllm_config",
         lambda: SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=2)),
     )
-    monkeypatch.setattr(lwd_host_channels, "get_tensor_model_parallel_rank", lambda: 3)
 
-    assert lwd_host_channels._my_dp_identity() == (2, 3)
+    assert lwd_host_channels._my_dp_rank() == 2
+
+
+def test_endpoint_rank_is_the_grid_leader_of_the_dp(monkeypatch) -> None:
+    """Host links terminate at one rank per DP. With PCP every PCP rank has a
+    TP0 of its own; the endpoint is the TP0 of PCP rank 0, not any TP0."""
+    monkeypatch.setattr(lwd_host_channels, "get_tp_group", lambda: SimpleNamespace(world_size=2, ranks=[5, 6]))
+    monkeypatch.setattr(lwd_host_channels, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=1))
+
+    assert lwd_host_channels.lwd_dp_endpoint_rank() == 3
 
 
 def test_the_cloud_dp_requires_a_data_port(monkeypatch) -> None:
