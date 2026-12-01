@@ -19,10 +19,7 @@ import time
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.distributed.parallel_state import (
-    get_tensor_model_parallel_rank,
-    get_tp_group,
-)
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
@@ -134,9 +131,13 @@ class LwdCloudWorker(LwdWorkerBase):
         )
         self._lwd_up_tail_sizes = self._lwd_up_layout.tail_sizes_per_token
         if lwd_config.topology.is_host_comm:
-            # Host links terminate at TP rank 0 of this instance world.
-            tp0_rank = global_rank - get_tensor_model_parallel_rank()
-            self._lwd_up_src_ranks = {connection: tp0_rank for connection in self._lwd_connections}
+            # Host links terminate at the (PCP 0, TP 0) rank of this instance
+            # world. Lazy import keeps the UCX stack out of the HCCL path.
+            from vllm_ascend.distributed.lwd_data_plane.host import (
+                lwd_dp_endpoint_rank,
+            )
+
+            self._lwd_up_src_ranks = {connection: lwd_dp_endpoint_rank() for connection in self._lwd_connections}
         else:
             from vllm.distributed.lwd import LwdParallelGroupsSpec
 
@@ -404,10 +405,8 @@ class LwdCloudWorker(LwdWorkerBase):
         if connection_id not in self._lwd_connections:
             self._lwd_connections = (*self._lwd_connections, connection_id)
             if hasattr(self, "_lwd_up_src_ranks"):
-                # Host comm maps every connection to the TP0 rank.
-                from vllm.distributed.parallel_state import get_tp_group
-
-                self._lwd_up_src_ranks[connection_id] = get_tp_group().ranks[0]
+                # Host comm maps every connection to the DP's (PCP 0, TP 0) rank.
+                self._lwd_up_src_ranks[connection_id] = lwd_host_channels.lwd_dp_endpoint_rank()
 
         if not lwd_host_channels._UCX_LISTENERS:
             return None  # not the endpoint Worker; state already extended
