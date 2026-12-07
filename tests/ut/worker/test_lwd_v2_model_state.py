@@ -55,7 +55,7 @@ def _cloud_config(tmp_path: Path, layer_type: str) -> VllmConfig:
             {
                 "deployment": {
                     "mode": 0,
-                    "scene": "single_instance",
+                    "scene": "lwd_cluster",
                     "hccl_world_size": 2,
                     "edges_num": 1,
                     "clouds_num": 1,

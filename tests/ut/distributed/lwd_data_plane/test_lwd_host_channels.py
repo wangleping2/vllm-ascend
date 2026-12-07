@@ -122,7 +122,7 @@ def _cloud_share_topology(*, sidecar: bool = False) -> LwdTopology:
         {
             "deployment": {
                 "mode": 0,
-                "scene": "cloud_share",
+                "scene": "lwd_cluster",
                 "edges_num": 2,
                 "clouds_num": 1,
                 "data_plane_comm": "host",
@@ -185,14 +185,14 @@ def _instance(identity: int, prefix: str, *, cloud: bool) -> dict[str, Any]:
 
 
 def _host_config(role: str, *, deployment: str = "in_process") -> LwdConfig:
-    """cloud_share (2 edges, 1 cloud) and lwd_cluster (1 edge, 2 clouds)."""
+    """lwd_cluster with two edges and one cloud, or one edge and two clouds."""
     edges = 2 if role == "cloud" else 1
     clouds = 1 if role == "cloud" else 2
     topology = LwdTopology.from_dict(
         {
             "deployment": {
                 "mode": 0,
-                "scene": "cloud_share" if role == "cloud" else "lwd_cluster",
+                "scene": "lwd_cluster",
                 "edges_num": edges,
                 "clouds_num": clouds,
                 "data_plane_comm": "host",
@@ -211,7 +211,7 @@ def _host_config(role: str, *, deployment: str = "in_process") -> LwdConfig:
 
 
 def _single_instance_config(role: str, *, dp_count: int = 2) -> LwdConfig:
-    """single_instance host layout: one edge, one cloud, several DPs."""
+    """Host layout of one edge, one cloud and several DPs."""
 
     def instance(identity: int, prefix: str, *, cloud: bool) -> dict[str, Any]:
         dps: list[dict[str, Any]] = []
@@ -230,7 +230,7 @@ def _single_instance_config(role: str, *, dp_count: int = 2) -> LwdConfig:
         {
             "deployment": {
                 "mode": 0,
-                "scene": "single_instance",
+                "scene": "lwd_cluster",
                 "edges_num": 1,
                 "clouds_num": 1,
                 "data_plane_comm": "host",
