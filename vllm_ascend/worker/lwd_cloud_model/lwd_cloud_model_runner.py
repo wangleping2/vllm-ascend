@@ -1165,7 +1165,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     embeds[row : row + window.rows],
                 )
                 engram.write_prompt_hashes(
-                    window.req_index,
+                    window.req_id,
                     output,
                     engram_hashes[row : row + window.rows],
                 )

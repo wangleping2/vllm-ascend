@@ -1,23 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.lwd.cloud_input import (
     LwdCloudBatchView,
+    LwdPcpRowLayout,
     LwdPromptWindow,
     LwdStagedWindow,
 )
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LwdEmbedLookup
-from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import LwdEngramDims, LwdEngramInputs
+from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import LwdEngramBatchView, LwdEngramDims, LwdEngramInputs
 from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import LwdReqEmbed
 from vllm_ascend.worker.lwd_cloud_model.v2.cloud_input import LwdAscendCloudInputAssembler
 from vllm_ascend.worker.lwd_cloud_model.v2.model_state import LwdAscendCloudEngramModelState
 from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
+
+_DIMS = LwdEngramDims(
+    num_layers=1,
+    num_hash_cols=2,
+    max_ngram_size=3,
+    image_token_id=10,
+    image_pad_token_id=11,
+)
+_PROMPT_LEN = 8
+"""Prompt length of the request every PCP batch below schedules rows 0-3 of."""
 
 
 def test_engram_record_starts_with_a_prefix_hit_chunk() -> None:
@@ -183,3 +199,109 @@ def test_v2_engram_rebuilds_prefill_decode_and_full_inputs(monkeypatch) -> None:
     assert full["external_hashes"].shape == (2, 1, 2)
     assert full["engram_query_start_loc"].tolist() == [0, 2]
     assert full["engram_valid_token_count"].item() == 2
+
+
+_PCP_SCHEDULED_ROWS = 4
+"""Rows of the prompt the request of every PCP batch below schedules."""
+_PCP_HASHES = torch.arange(101, 109, dtype=torch.int32).view(_PCP_SCHEDULED_ROWS, 1, 2)
+
+
+def _pcp_local_batch(monkeypatch, pcp_rank: int) -> tuple[PCPManager, InputBatch]:
+    """Rank ``pcp_rank``'s batch for one request scheduling the first rows of
+    its prompt, partitioned by a real PCP manager: PCP=2 gives every rank its
+    head and its tail chunk, one row each."""
+    num_tokens = _PCP_SCHEDULED_ROWS
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d",
+        lambda value, device=None, dtype=None, out=None: (
+            out.copy_(torch.as_tensor(value)) if out is not None else torch.as_tensor(value)
+        ),
+    )
+    buffers = InputBuffers(4, num_tokens, torch.device("cpu"))
+    batch = InputBatch.make_dummy(1, num_tokens, buffers, is_padding=False)
+    buffers.input_ids[:num_tokens] = torch.arange(num_tokens)
+    global_batch = replace(
+        batch,
+        req_ids=["r1"],
+        num_scheduled_tokens=np.array([num_tokens], dtype=np.int32),
+        query_start_loc=buffers.query_start_loc[:2],
+        query_start_loc_np=np.array([0, num_tokens], dtype=np.int32),
+        num_computed_tokens_np=np.zeros(1, dtype=np.int32),
+        prefill_len_np=np.array([_PROMPT_LEN], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        has_prefill=True,
+        input_ids=buffers.input_ids[:num_tokens],
+        positions=buffers.positions[:num_tokens],
+        is_padding=buffers.is_padding[:num_tokens],
+    )
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=pcp_rank,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+        max_num_reqs=4,
+        max_num_tokens=num_tokens,
+    )
+    local = manager.partition_batch(
+        global_batch,
+        BatchExecutionDescriptor(CUDAGraphMode.NONE, num_tokens, None),
+    )
+    return manager, local
+
+
+def _pcp_engram_inputs() -> LwdEngramInputs:
+    table = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    return LwdEngramInputs(
+        _DIMS,
+        torch.device("cpu"),
+        LwdEmbedLookup(table, vocab_start=0, vocab_size=2),
+        max_num_tokens=8,
+        max_num_reqs=4,
+        num_spec_tokens=0,
+    )
+
+
+def _stage_on_host(src: np.ndarray, n: int) -> torch.Tensor:
+    return torch.as_tensor(np.array(src[:n], copy=True))
+
+
+def _pcp_local_view(local: InputBatch) -> LwdEngramBatchView:
+    return LwdEngramBatchView(
+        req_ids=local.req_ids,
+        num_computed_tokens=local.num_computed_tokens_np[: local.num_reqs],
+        num_prompt_tokens=np.full(local.num_reqs, _PROMPT_LEN, dtype=np.int32),
+    )
+
+
+@pytest.mark.parametrize("pcp_rank, global_rows", [(0, [0, 3]), (1, [1, 2])])
+def test_pcp_prompt_hashes_are_gathered_into_the_rank_local_rows(monkeypatch, pcp_rank, global_rows) -> None:
+    """Under PCP the UP hashes arrive in the rows of the global batch the
+    prompt window is planned in, while the model reads this rank's rows: the
+    head and the tail chunk of the request."""
+    manager, local = _pcp_local_batch(monkeypatch, pcp_rank)
+    assert local.req_ids == ["r1", "r1"]
+    engram = _pcp_engram_inputs()
+    engram.add_prompt_chunk("r1", 0, _PROMPT_LEN, [], torch.zeros(4, 2, dtype=torch.bfloat16))
+    engram.write_prompt_hashes("r1", 0, _PCP_HASHES, LwdPcpRowLayout(manager.local_gather_idx, local.num_tokens))
+
+    engram.plan_step(_pcp_local_view(local), local.num_scheduled_tokens, _stage_on_host)
+    ids = engram.model_input_ids(local.input_ids, local.num_tokens)
+
+    assert ids.tolist() == [0, 0]
+    external = engram.device_inputs()
+    assert external["external_hashes"][:2].tolist() == _PCP_HASHES[global_rows].tolist()
+    assert external["external_rows"][:2].all()
+
+
+def test_pcp_prompt_rows_of_a_request_without_up_hashes_are_rejected(
+    monkeypatch,
+) -> None:
+    """A rank's rows of one request are told apart by request, not by batch
+    row: hashes received for another request leave them without any."""
+    manager, local = _pcp_local_batch(monkeypatch, 0)
+    engram = _pcp_engram_inputs()
+    engram.add_prompt_chunk("r1", 0, _PROMPT_LEN, [], torch.zeros(4, 2, dtype=torch.bfloat16))
+    engram.write_prompt_hashes("r2", 0, _PCP_HASHES, LwdPcpRowLayout(manager.local_gather_idx, local.num_tokens))
+
+    with pytest.raises(ValueError, match=r"prompt rows \[0, 1\) of r1 have no UP Engram hashes"):
+        engram.plan_step(_pcp_local_view(local), local.num_scheduled_tokens, _stage_on_host)

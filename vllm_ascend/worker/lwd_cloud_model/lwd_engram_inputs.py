@@ -17,6 +17,11 @@ The lookback window is built on device from the device positions: under async
 speculative decoding the CPU computed-token counts run ahead by the drafts
 assumed accepted, while the hash kernel locates window cells from the device
 chunk start.
+
+All of it is in the rank-local batch rows, under PCP too: a prompt row's hash
+is the edge's whatever the chunk it belongs to, and a decode row's history is
+the window and the generated tokens. The UP hashes alone arrive in the global
+batch rows the prompt window is planned in, and are gathered from there.
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ from vllm_ascend.worker.lwd_hash.lwd_up_payload import lwd_engram_payload_dims
 if TYPE_CHECKING:
     from torch import nn
     from vllm.config import ModelConfig
+    from vllm.v1.worker.gpu.lwd.cloud_input import LwdPcpRowLayout
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 LwdStageToDevice = Callable[[np.ndarray, int], torch.Tensor]
@@ -199,7 +205,13 @@ class LwdEngramInputs:
         self._cols = torch.arange(dims.lookback_depth, device=device)
         self.row_codes_capacity = max_num_tokens
         self.window_capacity = max_num_reqs * (1 + dims.lookback_depth)
-        self._step_injected: set[int] = set()
+        self._step_injected: set[str] = set()
+        """Requests whose UP hashes this step has received."""
+        self._global_hashes: torch.Tensor | None = None
+        """UP hashes of one step in global-batch rows, allocated by the first
+        PCP prompt window and gathered into ``_hashes`` by ``plan_step``."""
+        self._hash_row_layout: LwdPcpRowLayout | None = None
+        """Set while ``_global_hashes`` holds this step's ungathered hashes."""
         self._step_tokens: int | None = None
         self._step_row_codes: torch.Tensor | None = None
 
@@ -333,13 +345,29 @@ class LwdEngramInputs:
         starts, lengths = image_spans[:, 0, None], image_spans[:, 1, None]
         return ((positions >= starts) & (positions < starts + lengths)).any(axis=0)
 
-    def write_prompt_hashes(self, batch_index: int, out: int, hashes: torch.Tensor) -> None:
-        """Copy one request's UP bucket indices to its rows starting at ``out``."""
+    def write_prompt_hashes(
+        self,
+        req_id: str,
+        out: int,
+        hashes: torch.Tensor,
+        row_layout: LwdPcpRowLayout | None = None,
+    ) -> None:
+        """Copy one request's UP bucket indices to its prompt rows from ``out``.
+
+        The rows are the model's input rows, except under PCP (``row_layout``
+        is set): the prompt window is planned on the global batch there, so
+        the hashes are kept in global rows and ``plan_step`` gathers this
+        rank's out of them.
+        """
+        if row_layout is not None and self._global_hashes is None:
+            self._global_hashes = torch.zeros_like(self._hashes)
+        target = self._hashes if row_layout is None else self._global_hashes
         count = hashes.shape[0]
-        if out + count > self._hashes.shape[0]:
+        if out + count > target.shape[0]:
             raise ValueError(f"[LWD] Engram prompt rows [{out}, {out + count}) exceed the step capacity")
-        self._hashes[out : out + count].copy_(hashes)
-        self._step_injected.add(batch_index)
+        target[out : out + count].copy_(hashes)
+        self._hash_row_layout = row_layout
+        self._step_injected.add(req_id)
 
     def plan_step(
         self,
@@ -355,6 +383,7 @@ class LwdEngramInputs:
             ValueError: A request mixes prompt and generated rows in one step,
                 or its prompt rows have no UP hashes or no Engram record.
         """
+        self._gather_prompt_hashes()
         counts = num_scheduled_tokens[: len(batch.req_ids)]
         total = int(counts.sum())
         codes: np.ndarray | None = None
@@ -366,16 +395,29 @@ class LwdEngramInputs:
             if count and start < prompt_len:
                 if codes is None:
                     codes = np.full(total, _LWD_HASHED_ROW, dtype=np.int32)
-                self._plan_prompt_rows(req_id, index, start, prompt_len, codes[row : row + count])
+                self._plan_prompt_rows(req_id, start, prompt_len, codes[row : row + count])
             row += count
         self._step_injected.clear()
         self._step_tokens = total
         self._step_row_codes = None if codes is None else stage(codes, total)
 
+    def _gather_prompt_hashes(self) -> None:
+        """Move this step's UP hashes from the global rows to the model's rows.
+
+        Only the real rows are gathered: a padding row points at global row 0
+        and its external-row mask stays False.
+        """
+        layout = self._hash_row_layout
+        if layout is None:
+            return
+        assert self._global_hashes is not None
+        real_rows = layout.local_gather_idx[: layout.num_local_tokens]
+        self._hashes[: layout.num_local_tokens].copy_(self._global_hashes.index_select(0, real_rows))
+        self._hash_row_layout = None
+
     def _plan_prompt_rows(
         self,
         req_id: str,
-        batch_index: int,
         start: int,
         prompt_len: int,
         codes: np.ndarray,
@@ -388,7 +430,7 @@ class LwdEngramInputs:
             raise ValueError(
                 f"[LWD] rows [{start}, {end}) of {req_id} cross its prompt length {prompt_len} in one step"
             )
-        if batch_index not in self._step_injected:
+        if req_id not in self._step_injected:
             raise ValueError(f"[LWD] prompt rows [{start}, {end}) of {req_id} have no UP Engram hashes")
         record = self._records.get(req_id)
         if record is None:
@@ -510,6 +552,7 @@ class LwdEngramInputs:
 
     def end_step(self) -> None:
         self._step_injected.clear()
+        self._hash_row_layout = None
         self._step_tokens = None
         self._step_row_codes = None
 
