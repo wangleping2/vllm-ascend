@@ -19,9 +19,10 @@ def test_runner_uses_native_dspark_speculator(monkeypatch) -> None:
     runner.speculative_config = SimpleNamespace(method="dspark")
     runner.vllm_config = object()
     runner.device = torch.device("cpu")
+    runner.req_states = object()
     selected = object()
     monkeypatch.setattr(
-        "vllm.v1.worker.gpu.model_runner.init_speculator",
+        "vllm_ascend.worker.v2.model_runner.init_speculator",
         lambda vllm_config, device, req_states: selected,
     )
 

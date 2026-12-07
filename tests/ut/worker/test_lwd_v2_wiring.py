@@ -15,19 +15,27 @@ from vllm_ascend.worker.lwd_cloud_model.v2.cloud_input import (
 from vllm_ascend.worker.lwd_cloud_model.v2.model_runner import (
     LwdAscendCloudModelRunnerV2,
 )
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 
-def test_non_endpoint_receives_payload_and_lookahead(monkeypatch) -> None:
+def _no_tail_assembler(enable_lookahead: bool) -> LwdAscendCloudInputAssembler:
+    """An assembler for a model without hash-MoE or Engram layers: the UP
+    payload carries the embeddings only."""
     assembler = LwdAscendCloudInputAssembler.__new__(LwdAscendCloudInputAssembler)
     super(LwdAscendCloudInputAssembler, assembler).__init__(
         device=torch.device("cpu"),
         hidden_size=2,
         max_num_tokens=4,
-        enable_lookahead=True,
+        enable_lookahead=enable_lookahead,
     )
+    assembler.up_payload_layout = LwdUpPayloadLayout(hidden_size=2)
     assembler.lwd_hash_state = None
-    assembler.num_hash_layers = 0
-    assembler.num_experts_per_tok = 0
+    assembler.lwd_engram_inputs = None
+    return assembler
+
+
+def test_non_endpoint_receives_payload_and_lookahead(monkeypatch) -> None:
+    assembler = _no_tail_assembler(enable_lookahead=True)
     view = LwdCloudBatchView(
         req_ids=["r1"],
         idx_mapping_np=np.array([3]),
@@ -51,6 +59,10 @@ def test_non_endpoint_receives_payload_and_lookahead(monkeypatch) -> None:
         "vllm_ascend.worker.lwd_cloud_model.v2.cloud_input.get_tp_group",
         lambda: group,
     )
+    monkeypatch.setattr(
+        "vllm_ascend.worker.lwd_cloud_model.v2.cloud_input.get_pcp_group",
+        lambda: SimpleNamespace(world_size=1),
+    )
     monkeypatch.setattr("torch.distributed.broadcast", broadcast)
     monkeypatch.setattr("torch.cuda.current_stream", lambda: SimpleNamespace())
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
@@ -65,44 +77,43 @@ def test_non_endpoint_receives_payload_and_lookahead(monkeypatch) -> None:
 
 
 class _LocalPromptStage:
+    """Whole-prompt rows of two four-token requests, two elements per row:
+    row ``i`` of ``e0-r1`` is ``[2i + 1, 2i + 2]``, of ``e1-r2`` ``[2i + 10, 2i + 11]``."""
+
     def __init__(self) -> None:
-        self.host = torch.arange(1, 9, dtype=torch.bfloat16)
-        self.consumed = 0
+        self._requests = {
+            req_id: SimpleNamespace(host=torch.arange(first, first + 8, dtype=torch.bfloat16))
+            for req_id, first in (("e0-r1", 1), ("e1-r2", 10))
+        }
+        self._consumed = dict.fromkeys(self._requests, 0)
 
     def take_req(self, req_id: str) -> SimpleNamespace:
-        assert req_id == "e0-r1"
-        return SimpleNamespace(host=self.host)
+        return self._requests[req_id]
 
     def recv_rows(self, req_id: str) -> int:
         return 4
 
     def consumed_rows(self, req_id: str) -> int:
-        return self.consumed
+        return self._consumed[req_id]
 
     def segment_for(self, req_id: str, n_rows: int) -> tuple[int, int, int]:
-        return self.consumed * 2, n_rows * 2, 0
+        return self._consumed[req_id] * 2, n_rows * 2, 0
 
     def consume(self, req_id: str, n_rows: int) -> None:
-        self.consumed += n_rows
+        self._consumed[req_id] += n_rows
 
 
-def test_mixed_connections_use_their_own_payload_and_lookahead_sources(monkeypatch) -> None:
-    assembler = LwdAscendCloudInputAssembler.__new__(LwdAscendCloudInputAssembler)
-    super(LwdAscendCloudInputAssembler, assembler).__init__(
-        device=torch.device("cpu"),
-        hidden_size=2,
-        max_num_tokens=4,
-        enable_lookahead=True,
-    )
-    assembler.lwd_hash_state = None
-    assembler.num_hash_layers = 0
-    assembler.num_experts_per_tok = 0
+def test_mixed_connections_use_their_own_payload_and_lookahead_windows(monkeypatch) -> None:
+    """Two connections of one DP both terminate at its leader rank. Each
+    connection's windows are harvested from its own requests and fanned out
+    on their own, in connection order: the payload, then the lookahead."""
+    assembler = _no_tail_assembler(enable_lookahead=True)
     connections = [LwdConnectionId(0, 0, 0), LwdConnectionId(1, 0, 0)]
     stage = _LocalPromptStage()
     assembler.bind_prompt_stage(
         stage,
         lambda req_id: connections[int(req_id[1])],
-        {connections[0]: 4, connections[1]: 5},
+        {connections[0]: 4, connections[1]: 4},
         local_rank=4,
     )
     view = LwdCloudBatchView(
@@ -116,10 +127,6 @@ def test_mixed_connections_use_their_own_payload_and_lookahead_sources(monkeypat
     broadcasts = []
 
     def broadcast(tensor, *, src, group, async_op):
-        if tensor.ndim == 1 and src == 5:
-            tensor.copy_(torch.arange(10, 14, dtype=torch.bfloat16))
-        elif tensor.ndim == 2:
-            tensor.fill_(8 if src == 4 else 9)
         broadcasts.append((tensor.clone(), src))
         return SimpleNamespace(wait=lambda: None)
 
@@ -136,6 +143,10 @@ def test_mixed_connections_use_their_own_payload_and_lookahead_sources(monkeypat
         "vllm_ascend.worker.lwd_cloud_model.v2.cloud_input.get_tp_group",
         lambda: SimpleNamespace(world_size=2, ranks=[4, 5], device_group="hccl"),
     )
+    monkeypatch.setattr(
+        "vllm_ascend.worker.lwd_cloud_model.v2.cloud_input.get_pcp_group",
+        lambda: SimpleNamespace(world_size=1),
+    )
     monkeypatch.setattr("torch.cuda.Stream", lambda device: _Stream())
     monkeypatch.setattr("torch.cuda.Event", _Event)
     monkeypatch.setattr("torch.cuda.stream", lambda stream: __import__("contextlib").nullcontext())
@@ -147,11 +158,14 @@ def test_mixed_connections_use_their_own_payload_and_lookahead_sources(monkeypat
     assembler.stage_prompt_window(view, inputs_embeds, next_prompt_embeds)
 
     assert inputs_embeds.tolist() == [[1.0, 2.0], [3.0, 4.0], [10.0, 11.0], [12.0, 13.0]]
-    assert next_prompt_embeds.tolist() == [[8.0, 8.0], [9.0, 9.0]]
-    assert [src for _tensor, src in broadcasts] == [4, 4, 5, 5]
+    assert next_prompt_embeds.tolist() == [[5.0, 6.0], [14.0, 15.0]]
+    assert [src for _tensor, src in broadcasts] == [4, 4, 4, 4]
     assert broadcasts[0][0].tolist() == [1.0, 2.0, 3.0, 4.0]
+    assert broadcasts[1][0].tolist() == [[5.0, 6.0]]
     assert broadcasts[2][0].tolist() == [10.0, 11.0, 12.0, 13.0]
-    assert stage.consumed == 2
+    assert broadcasts[3][0].tolist() == [[14.0, 15.0]]
+    assert stage.consumed_rows("e0-r1") == 2
+    assert stage.consumed_rows("e1-r2") == 2
 
 
 def test_lwd_runner_selects_ascend_mtp_speculator(monkeypatch) -> None:
