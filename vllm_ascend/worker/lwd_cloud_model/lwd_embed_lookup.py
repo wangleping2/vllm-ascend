@@ -22,10 +22,14 @@ costs one extra comparison and never a wrong id.
 from __future__ import annotations
 
 import random
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from vllm.lwd_logger import lwd_logger
+
+if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
 
 LWD_NO_EMBED_ROW = -1
 """Id reported for an embedding row no table row matches."""
@@ -40,12 +44,23 @@ _LWD_INT_VIEWS = {1: torch.int8, 2: torch.int16, 4: torch.int32}
 """Integer type of the same width as a float element, to read its bits."""
 
 
+def _vocabulary_shard_groups() -> list[GroupCoordinator]:
+    """The groups over which the embedding table is split and that hold more
+    than one rank: tensor parallel, and prefill context parallel when the
+    model shards the vocabulary over TP x PCP."""
+    if not dist.is_initialized():
+        return []
+    from vllm.distributed import get_pcp_group, get_tp_group
+
+    return [group for group in (get_tp_group(), get_pcp_group()) if group.world_size > 1]
+
+
 class LwdEmbedLookup:
     """Raw ids of embedding rows, by digest of the cloud's own embedding table.
 
     One instance per cloud worker, built once the model has loaded. Tensor
-    parallelism splits the table over the vocabulary, so each rank answers for
-    its own shard and the ranks reduce their findings.
+    and prefill context parallelism split the table over the vocabulary, so
+    each rank answers for its own shard and the ranks reduce their findings.
     """
 
     def __init__(self, weight: torch.Tensor, vocab_start: int, vocab_size: int) -> None:
@@ -153,12 +168,9 @@ class LwdEmbedLookup:
         # A row belongs to exactly one shard, so the lowest id over the ranks
         # is the finding of whichever rank holds it. A rank holding none sends
         # the miss sentinel, which no real id can lose to.
-        from vllm.distributed import get_tp_group
-
-        tp_group = get_tp_group() if dist.is_initialized() else None
-        if tp_group is not None and tp_group.world_size > 1:
+        for group in _vocabulary_shard_groups():
             device_found = found.to(self._weight.device)
-            dist.all_reduce(device_found, op=dist.ReduceOp.MIN, group=tp_group.device_group)
+            dist.all_reduce(device_found, op=dist.ReduceOp.MIN, group=group.device_group)
             found = device_found.cpu()
         return [LWD_NO_EMBED_ROW if id_ == _LWD_MISS else int(id_) for id_ in found.tolist()]
 

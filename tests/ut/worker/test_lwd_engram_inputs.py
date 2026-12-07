@@ -18,7 +18,11 @@ from vllm.v1.worker.gpu.lwd.cloud_input import (
 )
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
-from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LwdEmbedLookup
+from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import (
+    _LWD_MISS,
+    LWD_NO_EMBED_ROW,
+    LwdEmbedLookup,
+)
 from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import LwdEngramBatchView, LwdEngramDims, LwdEngramInputs
 from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import LwdReqEmbed
 from vllm_ascend.worker.lwd_cloud_model.v2.cloud_input import LwdAscendCloudInputAssembler
@@ -372,3 +376,34 @@ def test_pcp_full_decode_graph_locates_requests_in_the_rank_local_rows(
 
     assert full["engram_query_start_loc"].tolist() == [0, 1, 2]
     assert full["engram_valid_token_count"].item() == 2
+
+
+def test_embed_lookup_reduces_over_the_pcp_group_after_the_tp_group(
+    monkeypatch,
+) -> None:
+    """With the PCP x TP vocabulary sharding the id of a prompt-tail row can
+    live on another PCP rank's shard of the table."""
+    table = torch.tensor([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]], dtype=torch.bfloat16)
+    lookup = LwdEmbedLookup(table[:2], vocab_start=0, vocab_size=4)
+    other_shard = torch.tensor([_LWD_MISS, 2, _LWD_MISS], dtype=torch.int64)
+    reductions = []
+
+    def all_reduce(found, *, op, group):
+        reductions.append(group)
+        torch.minimum(found, other_shard, out=found)
+
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    monkeypatch.setattr("torch.distributed.all_reduce", all_reduce)
+    monkeypatch.setattr(
+        "vllm.distributed.get_tp_group",
+        lambda: SimpleNamespace(world_size=1, device_group="tp"),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.get_pcp_group",
+        lambda: SimpleNamespace(world_size=2, device_group="pcp"),
+    )
+
+    ids = lookup.lookup(torch.stack([table[0], table[2], table[1] + 1]))
+
+    assert ids == [0, 2, LWD_NO_EMBED_ROW]
+    assert reductions == ["pcp"]
