@@ -93,16 +93,32 @@ class LwdAscendCloudEngramModelState(LwdAscendCloudModelState, EngramModelState)
             raise ValueError("[LWD] Engram state requires a model with Engram layers")
         self.lwd_embed_lookup = lwd_embed_lookup(model)
         max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        # The hash reads the window by the request's ordinal in the batch it
+        # hashes, the rank-local one on this state; PCP gives a rank up to two
+        # requests per prefill.
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1 and self.lookback_token_ids is not None:
+            self.lookback_token_ids = torch.full(
+                (self.max_num_local_reqs, self.lookback_token_ids.shape[1]),
+                -1,
+                dtype=torch.int32,
+                device=device,
+            )
         self.lwd_engram_inputs = LwdEngramInputs(
             dims,
             device,
             self.lwd_embed_lookup,
             max(self.max_num_tokens, max_capture),
-            self.max_num_reqs,
+            self.max_num_local_reqs,
             vllm_config.num_speculative_tokens,
         )
         self.lwd_input_assembler.bind_engram_inputs(self.lwd_engram_inputs)
         self._lwd_engram_staging: dict[str, LwdPinnedStaging] = {}
+
+    def _engram_hash_batch(self, input_batch: AscendInputBatch, dummy: bool) -> tuple[AscendInputBatch, None]:
+        # A prompt row takes the edge's hash whatever its history, and a decode
+        # row's history is the rank-local lookback window: the hash needs no
+        # row beyond the model's own, so not the global batch under PCP.
+        return input_batch, None
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)

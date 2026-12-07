@@ -90,11 +90,11 @@ class EngramModelState(AscendModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
         # PCP represents each prefill's front/back chunks as separate local
-        # requests. Only the gathered replay metadata uses that local layout.
-        max_num_local_reqs = self.max_num_reqs
+        # requests.
+        self.max_num_local_reqs: int = self.max_num_reqs
         if vllm_config.parallel_config.prefill_context_parallel_size > 1:
-            max_num_local_reqs *= 2
-        self._replay_start = CpuGpuBuffer(max_num_local_reqs, dtype=torch.int32, device=device, pin_memory=False)
+            self.max_num_local_reqs *= 2
+        self._replay_start = CpuGpuBuffer(self.max_num_local_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self._global_replay_start = CpuGpuBuffer(self.max_num_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self._replay_groups: tuple[int, torch.Tensor] | None = None
         layers = getattr(model, "decoder_replay_layers", None)
@@ -248,12 +248,7 @@ class EngramModelState(AscendModelState):
         if window is None:
             return model_inputs
         dummy = input_batch.is_dummy or self.kvpp_is_dummy_run or ring_state_update_skipped()
-        batch = input_batch
-        token_indices = None
-        if self.pcp_context is not None and not dummy:
-            # Hash contiguous requests; select local rows only after hashing.
-            batch = self.pcp_context.global_batch
-            token_indices = self.pcp_context.local_token_indices
+        batch, token_indices = self._engram_hash_batch(input_batch, dummy)
         if dummy:
             # Idle ranks still participate in lookup, but have no history.
             window.fill_(-1)
@@ -302,6 +297,20 @@ class EngramModelState(AscendModelState):
         }
         model_inputs.update(self.model.prepare_engram_graph_inputs(input_batch.num_tokens_after_padding))
         return model_inputs
+
+    def _engram_hash_batch(
+        self, input_batch: AscendInputBatch, dummy: bool
+    ) -> tuple[AscendInputBatch, torch.Tensor | None]:
+        """The batch whose rows are hashed, and how to select the model's rows
+        out of it (None when they are the same rows).
+
+        A PCP rank holds chunks of a request, whose first tokens lack the
+        history the hash reads in the batch: the hash runs over the contiguous
+        requests of the global batch and selects the rank-local rows afterwards.
+        """
+        if self.pcp_context is not None and not dummy:
+            return self.pcp_context.global_batch, self.pcp_context.local_token_indices
+        return input_batch, None
 
     def prepare_engram_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         self._engram_inputs = None

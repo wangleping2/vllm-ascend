@@ -130,54 +130,69 @@ def test_v2_up_engram_segments_stage_and_inject() -> None:
     _stage_v2_engram_prompt()
 
 
-def test_v2_engram_rebuilds_prefill_decode_and_full_inputs(monkeypatch) -> None:
-    _, engram = _stage_v2_engram_prompt()
+def _engram_state(engram: LwdEngramInputs, num_reqs: int, staging: dict, monkeypatch) -> LwdAscendCloudEngramModelState:
+    """An LWD Engram cloud state around ``engram`` on the CPU, with the native
+    lookback gather stubbed out: the LWD window replaces what it collects."""
     state = LwdAscendCloudEngramModelState.__new__(LwdAscendCloudEngramModelState)
     state._cg_mode = CUDAGraphMode.NONE
     state.kvpp_is_dummy_run = False
     state.device = torch.device("cpu")
     state.pcp_context = None
     state.lwd_engram_inputs = engram
-    state.lookback_token_ids = torch.full((1, 2), -1, dtype=torch.int32)
-    state._lwd_engram_staging = {}
+    state.lookback_token_ids = torch.full((num_reqs, engram.dims.lookback_depth), -1, dtype=torch.int32)
+    state._lwd_engram_staging = staging
     state.model = SimpleNamespace(prepare_engram_graph_inputs=lambda num_tokens: {})
-    req_states = SimpleNamespace(
-        prompt_len=SimpleNamespace(np=np.array([2], dtype=np.int32)),
-        all_token_ids=SimpleNamespace(gpu=torch.zeros((1, 8), dtype=torch.int32)),
-        num_computed_tokens=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.int32)),
-    )
     gather_kernel = MagicMock()
     gather_kernel.__getitem__.return_value = lambda *args, **kwargs: None
     monkeypatch.setattr(
         "vllm_ascend.ops.triton.engram_lookback._gather_lookback_kernel",
         gather_kernel,
     )
+    return state
 
-    def batch(start: int, token_ids: list[int]) -> SimpleNamespace:
-        count = len(token_ids)
-        return SimpleNamespace(
-            req_ids=["req"],
-            num_reqs=1,
-            num_tokens=count,
-            num_tokens_after_padding=count,
-            is_dummy=False,
-            num_scheduled_tokens=np.array([count], dtype=np.int32),
-            num_computed_tokens_np=np.array([start], dtype=np.int32),
-            idx_mapping_np=np.array([0]),
-            idx_mapping=torch.tensor([0]),
-            input_ids=torch.tensor(token_ids, dtype=torch.int32),
-            positions=torch.arange(start, start + count, dtype=torch.int64),
-            query_start_loc=torch.tensor([0, count], dtype=torch.int32),
-        )
 
-    prefill = state.prepare_engram_inputs(batch(0, [99, 99]), req_states)
+def _req_states(prompt_lens: list[int]) -> SimpleNamespace:
+    num_reqs = len(prompt_lens)
+    return SimpleNamespace(
+        prompt_len=SimpleNamespace(np=np.array(prompt_lens, dtype=np.int32)),
+        all_token_ids=SimpleNamespace(gpu=torch.zeros((num_reqs, 16), dtype=torch.int32)),
+        num_computed_tokens=SimpleNamespace(gpu=torch.zeros(num_reqs, dtype=torch.int32)),
+    )
+
+
+def _batch(req_ids: list[str], starts: list[int], token_ids: list[list[int]]) -> SimpleNamespace:
+    """A batch of one chunk per request: request ``i`` schedules
+    ``token_ids[i]`` from computed-token offset ``starts[i]``."""
+    counts = [len(ids) for ids in token_ids]
+    return SimpleNamespace(
+        req_ids=req_ids,
+        num_reqs=len(req_ids),
+        num_tokens=sum(counts),
+        num_tokens_after_padding=sum(counts),
+        is_dummy=False,
+        num_scheduled_tokens=np.array(counts, dtype=np.int32),
+        num_computed_tokens_np=np.array(starts, dtype=np.int32),
+        idx_mapping_np=np.arange(len(req_ids)),
+        idx_mapping=torch.arange(len(req_ids)),
+        input_ids=torch.tensor([token for ids in token_ids for token in ids], dtype=torch.int32),
+        positions=torch.cat([torch.arange(start, start + count) for start, count in zip(starts, counts)]),
+        query_start_loc=torch.tensor([0, *np.cumsum(counts)], dtype=torch.int32),
+    )
+
+
+def test_v2_engram_rebuilds_prefill_decode_and_full_inputs(monkeypatch) -> None:
+    _, engram = _stage_v2_engram_prompt()
+    state = _engram_state(engram, num_reqs=1, staging={}, monkeypatch=monkeypatch)
+    req_states = _req_states([2])
+
+    prefill = state.prepare_engram_inputs(_batch(["req"], [0], [[99, 99]]), req_states)
 
     assert prefill["input_ids"].tolist() == [0, 0]
     assert engram.device_inputs()["external_rows"][:2].all()
     assert state._engram_inputs["input_ids"].data_ptr() == prefill["input_ids"].data_ptr()
     engram.end_step()
 
-    decode = state.prepare_engram_inputs(batch(2, [7]), req_states)
+    decode = state.prepare_engram_inputs(_batch(["req"], [2], [[7]]), req_states)
 
     assert decode["input_ids"].tolist() == [7]
     assert decode["lookback_token_ids"][0].tolist() == [1, 0]
@@ -192,7 +207,7 @@ def test_v2_engram_rebuilds_prefill_decode_and_full_inputs(monkeypatch) -> None:
         "engram_valid_token_count": torch.zeros(1, dtype=torch.int32),
     }
 
-    full = state.prepare_engram_inputs(batch(0, [99, 99]), req_states)
+    full = state.prepare_engram_inputs(_batch(["req"], [0], [[99, 99]]), req_states)
 
     assert full["input_ids"].tolist() == [0, 0]
     assert full["external_rows"][:2].all()
@@ -305,3 +320,55 @@ def test_pcp_prompt_rows_of_a_request_without_up_hashes_are_rejected(
 
     with pytest.raises(ValueError, match=r"prompt rows \[0, 1\) of r1 have no UP Engram hashes"):
         engram.plan_step(_pcp_local_view(local), local.num_scheduled_tokens, _stage_on_host)
+
+
+def _host_staging() -> dict[str, SimpleNamespace]:
+    """Staging that keeps the row codes and the window on the host."""
+    return {
+        name: SimpleNamespace(stage_to_device=lambda src, n: torch.as_tensor(np.array(src[:n], copy=True)))
+        for name in ("engram_row_codes", "engram_window")
+    }
+
+
+def test_pcp_engram_hash_runs_on_the_rank_local_rows(monkeypatch) -> None:
+    """The native state hashes the global batch under PCP and selects the
+    local rows afterwards. LWD hands the hash the model's own rows instead,
+    so its ids, positions and request offsets must share one row space."""
+    engram = _pcp_engram_inputs()
+    state = _engram_state(engram, 4, _host_staging(), monkeypatch)
+    # Nothing of the global batch may be read: its stand-in has no attribute.
+    state.pcp_context = SimpleNamespace(global_batch=object(), local_token_indices=torch.tensor([0, 3]))
+    engram.add_prompt_chunk("r1", 0, _PROMPT_LEN, [], torch.zeros(4, 2, dtype=torch.bfloat16))
+    engram.write_prompt_hashes("r1", 0, _PCP_HASHES, LwdPcpRowLayout(torch.tensor([0, 3]), 2))
+
+    model_inputs = state.prepare_engram_inputs(
+        _batch(["r1", "r1"], [0, 3], [[9], [9]]), _req_states([_PROMPT_LEN, _PROMPT_LEN])
+    )
+
+    inputs = state._engram_inputs
+    assert inputs["token_indices"] is None
+    assert inputs["positions"].tolist() == [0, 3]
+    assert inputs["query_start_loc"].tolist() == [0, 1, 2]
+    assert inputs["input_ids"].shape == inputs["positions"].shape
+    assert model_inputs["external_hashes"][:2].tolist() == _PCP_HASHES[[0, 3]].tolist()
+
+
+def test_pcp_full_decode_graph_locates_requests_in_the_rank_local_rows(
+    monkeypatch,
+) -> None:
+    """The FULL decode graph hashes the model's local inputs and locates
+    their requests by the offsets published here: under PCP those are the
+    rank-local ones, not the global batch's."""
+    engram = _pcp_engram_inputs()
+    state = _engram_state(engram, 4, _host_staging(), monkeypatch)
+    state.pcp_context = SimpleNamespace(global_batch=object(), local_token_indices=torch.tensor([1]))
+    state._cg_mode = CUDAGraphMode.FULL
+    state._engram_graph_inputs = {
+        "engram_query_start_loc": torch.zeros(3, dtype=torch.int32),
+        "engram_valid_token_count": torch.zeros(1, dtype=torch.int32),
+    }
+
+    full = state.prepare_engram_inputs(_batch(["r2", "r3"], [8, 9], [[7], [8]]), _req_states([4, 4]))
+
+    assert full["engram_query_start_loc"].tolist() == [0, 1, 2]
+    assert full["engram_valid_token_count"].item() == 2
