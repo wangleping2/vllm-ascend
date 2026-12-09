@@ -248,23 +248,7 @@ def _single_instance_config(role: str, *, dp_count: int = 2) -> LwdConfig:
 def _edge_share_config() -> LwdConfig:
     """edge_share: one physical edge engine serves two logical edges, each
     connected to its own cloud DP over a one-to-one instance link."""
-    topology = LwdTopology.from_dict(
-        {
-            "deployment": {
-                "mode": 0,
-                "scene": "edge_share",
-                "edges_num": 2,
-                "clouds_num": 2,
-                "data_plane_comm": "host",
-                "data_plane_host": {"down_buffer_size": 32},
-            },
-            "feature_ctrl": {"enable_early_recv": False},
-            "edges": [_instance(identity, "10.0.0", cloud=False) for identity in range(2)],
-            "clouds": [_instance(identity, "10.1.0", cloud=True) for identity in range(2)],
-            "instance_links": [{"edge": 0, "cloud": 0}, {"edge": 1, "cloud": 1}],
-        }
-    )
-    return LwdConfig.from_topology("host_topology.yaml", "edge", 0, topology)
+    return LwdConfig.from_topology("host_topology.yaml", "edge", 0, _edge_share_topology())
 
 
 @pytest.fixture(autouse=True)
@@ -292,7 +276,7 @@ def _init(monkeypatch, config: LwdConfig, *, dp_rank: int = 0) -> None:
         "get_current_vllm_config",
         lambda: SimpleNamespace(
             lwd_config=config,
-            device_config=SimpleNamespace(device="npu"),
+            device_config=SimpleNamespace(device="npu", device_type="npu"),
         ),
     )
     monkeypatch.setattr(lwd_host_channels, "_my_dp_rank", lambda: dp_rank)
@@ -377,7 +361,7 @@ def _run_init(
             connections=connections,
         ),
         parallel_config=SimpleNamespace(data_parallel_rank=dp_rank),
-        device_config=SimpleNamespace(device="npu"),
+        device_config=SimpleNamespace(device="npu", device_type="npu"),
     )
     monkeypatch.setattr(lwd_host_channels, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(lwd_host_channels, "_my_instance_rank", lambda: instance_rank)
