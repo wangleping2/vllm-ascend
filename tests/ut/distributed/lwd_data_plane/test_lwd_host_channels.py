@@ -269,7 +269,13 @@ def _host_bootstrap(monkeypatch) -> None:
     )
 
 
-def _init(monkeypatch, config: LwdConfig, *, dp_rank: int = 0) -> None:
+def _init(
+    monkeypatch,
+    config: LwdConfig,
+    *,
+    dp_rank: int = 0,
+    instance_rank: int = 0,
+) -> None:
     """Bootstrap as the (PCP 0, TP 0) process of cloud DP `dp_rank`."""
     monkeypatch.setattr(
         lwd_host_channels,
@@ -280,7 +286,7 @@ def _init(monkeypatch, config: LwdConfig, *, dp_rank: int = 0) -> None:
         ),
     )
     monkeypatch.setattr(lwd_host_channels, "_my_dp_rank", lambda: dp_rank)
-    monkeypatch.setattr(lwd_host_channels, "_my_instance_rank", lambda: 0)
+    monkeypatch.setattr(lwd_host_channels, "_my_instance_rank", lambda: instance_rank)
     monkeypatch.setattr(lwd_host_channels, "lwd_dp_endpoint_rank", lambda: 0)
     lwd_host_channels.lwd_init_host_channels()
 
@@ -388,6 +394,19 @@ def test_two_edges_of_one_cloud_dp_share_one_listener(monkeypatch) -> None:
         down = ios[(edge_id, 0, 0, LwdChannelType.DOWN, "send")]
         assert up.config.listener is listener
         assert down.config.listener is listener
+
+
+def test_two_edges_of_a_pcp_cloud_dp_reach_only_the_leading_tp0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under PCP every PCP rank has a TP0 of its own. Only the DP's leader
+    holds the IO objects of both edges' links; the TP0 of another PCP rank
+    holds none, so a link is never claimed twice."""
+    _init(monkeypatch, _host_config("cloud"), instance_rank=2)
+
+    assert _Listener.created == []
+    assert lwd_host_channels._UCX_LISTENERS == {}
+    assert lwd_host_channels._UCX_IOS == {}
 
 
 def test_edge_builds_no_listener(monkeypatch) -> None:
