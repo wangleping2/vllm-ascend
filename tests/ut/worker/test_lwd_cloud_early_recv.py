@@ -16,6 +16,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 import pytest
+from vllm.v1.lwd_observability import lwd_observability
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -136,6 +137,7 @@ def load_worker_methods():
         "LwdUpPayloadLayout": up_payload.LwdUpPayloadLayout,
         "lwd_get_data_plane": lambda: None,
         "lwd_logger": fake_logger_module.lwd_logger,
+        "lwd_observability": lwd_observability,
         "_LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S": 0.0005,
         "_LWD_EARLY_RECV_ERROR_SLEEP_S": 0.01,
         "_LWD_EARLY_RECV_LOOP_SLEEP_S": 0.002,
